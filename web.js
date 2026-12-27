@@ -8,17 +8,29 @@ const store=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localSto
 const code=t=>/(?:^|#)([2-9a-hjkmnp-z]{8})$/.exec(t)?.[1]||/([0-9a-f]{48})/.exec(t)?.[1],inHash=()=>location.hash?code(location.hash):'';
 if(inHash())store('casa-llave',inHash());
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt()+';'),$=i=>document.getElementById(i);
-let T={},L={},timer,loading=null,again=false,offline=false;
+let T={},L={},writes=0,timer,loading=null,again=false,offline=false;
 const bad=e=>Object.assign(Error(e?.message||'red'),{code:e?.code==='42501'?'invalid_argument':/fetch|network|load failed/i.test(e?.message||'')?'unavailable':'error'});
 const snap=c=>({docs:Object.entries(T[c]||{}).map(([id,d])=>({id,data:()=>({...d})})),metadata:{fromCache:false}});
 const fire=c=>(L[c]||[]).forEach(f=>f(snap(c)));
-async function pull(){const n={};for(let i=0;;i+=1000){const{data,error}=await sb.from('docs').select('col,id,data').order('col').order('id').range(i,i+999);if(error)throw bad(error);for(const r of data)(n[r.col]??={})[r.id]=r.data;if(data.length<1000)break}T=n}
+async function pull(){const n={},w=writes;for(let i=0;;i+=1000){const{data,error}=await sb.from('docs').select('col,id,data').order('col').order('id').range(i,i+999);if(error)throw bad(error);for(const r of data)(n[r.col]??={})[r.id]=r.data;if(data.length<1000)break}if(w===writes)T=n;else again=true}
 async function refresh(){if(loading){again=true;return}loading=pull();try{await loading;if(offline){offline=false;$('status').hidden=true}Object.keys(L).forEach(fire)}catch{offline=true;$('status').hidden=false;$('status').querySelector('p').textContent='Sin conexión. Lo que ves puede estar desactualizado.'}finally{loading=null;if(again){again=false;refresh()}}}
 const soon=()=>{clearTimeout(timer);timer=setTimeout(refresh,200)};
+// Guarda solo si nadie cambió el registro desde que se leyó. eq compara sin importar el orden de las claves.
+const canon=v=>v&&typeof v==='object'?Array.isArray(v)?v.map(canon):Object.fromEntries(Object.keys(v).sort().map(k=>[k,canon(v[k])])):v,eq=(a,b)=>JSON.stringify(canon(a))===JSON.stringify(canon(b));
+const stale=()=>{soon();return Object.assign(Error('cambio'),{code:'conflict',msg:'La otra persona cambió esto recién. Ya se actualizó: revisa y prueba otra vez.'})};
+async function save(c,id,d){const row={col:c,id,data:d,updated_at:new Date().toISOString()};
+ if(c==='daily'){const{error}=await sb.from('docs').upsert(row);if(error)throw bad(error);return}
+ const base=T[c]?.[id];
+ for(let i=0;i<3;i++){const{data:cur,error}=await sb.from('docs').select('data,updated_at').eq('col',c).eq('id',id).maybeSingle();if(error)throw bad(error);
+  if(cur&&eq(cur.data,d))return;
+  if(!cur){if(base)throw stale();const{error:e}=await sb.from('docs').insert(row);if(!e)return;if(e.code!=='23505')throw bad(e);continue}
+  if(!base||!eq(cur.data,base))throw stale();
+  const{data:ok,error:e}=await sb.from('docs').update({data:d,updated_at:row.updated_at}).eq('col',c).eq('id',id).eq('updated_at',cur.updated_at).select('id');if(e)throw bad(e);if(ok.length)return}
+ throw stale()}
 const collection=c=>({
  doc:id=>{id=id||crypto.randomUUID();return{id,
-  set:async d=>{const{error}=await sb.from('docs').upsert({col:c,id,data:d,updated_at:new Date().toISOString()});if(error)throw bad(error);(T[c]??={})[id]=JSON.parse(JSON.stringify(d));fire(c);soon()},
-  delete:async()=>{const{error}=await sb.from('docs').delete().eq('col',c).eq('id',id);if(error)throw bad(error);if(T[c])delete T[c][id];fire(c);soon()}}},
+  set:async d=>{d=JSON.parse(JSON.stringify(d));await save(c,id,d);writes++;(T[c]??={})[id]=d;fire(c);soon()},
+  delete:async()=>{const{error}=await sb.from('docs').delete().eq('col',c).eq('id',id);if(error)throw bad(error);writes++;if(T[c])delete T[c][id];fire(c);soon()}}},
  onSnapshot:f=>{(L[c]??=[]).push(f);queueMicrotask(()=>f(snap(c)))}});
 
 function gate(){return new Promise(done=>{
