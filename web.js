@@ -49,7 +49,7 @@ const collection=c=>({
  onSnapshot:f=>{(L[c]??=[]).push(f);queueMicrotask(()=>f(snap(c)))}});
 
 // Funciones del servidor. Con sesión, se envía para comprobar que es un miembro de la casa.
-async function api(accion,b={}){const{data:{session}}=await sb.auth.getSession();let r;try{r=await fetch(URL_+'/functions/v1/casa',{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',apikey:KEY,...(session?{Authorization:'Bearer '+session.access_token}:{})},body:JSON.stringify({accion,...b})})}catch{throw Error('red')}
+async function api(accion,b={},fn='casa'){const{data:{session}}=await sb.auth.getSession();let r;try{r=await fetch(URL_+'/functions/v1/'+fn,{method:'POST',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json',apikey:KEY,...(session?{Authorization:'Bearer '+session.access_token}:{})},body:JSON.stringify({accion,...b})})}catch{throw Error('red')}
  const j=await r.json().catch(()=>({}));if(!r.ok||j.error)throw Error(j.error||'servidor');return j}
 const ios=/iPhone|iPad/.test(navigator.userAgent)||navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1,alone=()=>navigator.standalone===true||matchMedia('(display-mode:standalone)').matches;
 const device=()=>(/iPhone/.test(navigator.userAgent)?'iPhone':ios?'iPad':/Android/.test(navigator.userAgent)?'Android':/Mac/.test(navigator.userAgent)?'Mac':/Windows/.test(navigator.userAgent)?'Windows':'Equipo')+(alone()?', app instalada':'');
@@ -115,9 +115,12 @@ async function json(prompt){const n=new Date(),p=x=>String(x).padStart(2,'0'),fa
 
 const link=()=>location.origin+'/casa/#'+(T.acceso?.enlace?.token||''),cal=()=>URL_.replace('https:','webcal:')+'/functions/v1/casa?agenda='+(T.acceso?.agenda?.token||'');
 const fail={red:'No hay conexión. Prueba otra vez.',enlace:'Ese enlace no sirve. Debe ser de Google, iCloud u Outlook.',lectura:'No se pudo leer ese calendario. Revisa que copiaste el enlace completo.',muchos:'Ya hay seis calendarios. Quita uno primero.',sesion:'La sesión venció. Sal y vuelve a entrar.'},why=e=>Error(fail[e.message]||'No se pudo completar. Prueba otra vez.');
+// Recetas: la búsqueda y el permiso del iPad los atiende la función «cocina».
+const COOK={red:'No hay conexión. Las recetas guardadas se pueden ver igual.',enlace:'Ese enlace no sirve. Copia la dirección completa de la receta.',sin_receta:'Esa página no trae la receta ordenada. Puedes escribirla a mano.',sitio:'El sitio de recetas no respondió. Prueba con otra.',espera:'Muchas búsquedas seguidas. Prueba en un minuto.',texto:'Escribe qué quieres cocinar.',sesion:fail.sesion};
+const cocina=(a,b)=>api(a,b,'cocina').catch(e=>{throw Object.assign(Error(),{msg:COOK[e.message]||'No se pudo completar. Prueba otra vez.'})});
 const day=t=>new Date(t).toLocaleDateString('es-CL',{day:'numeric',month:'long'});
 window.casaWeb={
- loadCal,extra:d=>(C.m[d.slice(0,7)]||[]).filter(x=>x.days.includes(d)),onCal:f=>repaint=f,
+ cocina,loadCal,extra:d=>(C.m[d.slice(0,7)]||[]).filter(x=>x.days.includes(d)),onCal:f=>repaint=f,
  forms:({need,text,people})=>({
   extcal:()=>({t:'Conectar un calendario',f:[['nombre','Nombre','text',''],['url','Enlace del calendario','link',''],['persona','De quién es',[['both','De los dos'],...people()],store('nc-me')||'both']],html:'<details><summary>Dónde está el enlace en Google</summary><ol><li>En un computador, abre calendar.google.com.</li><li>Entra a la configuración de tu calendario, en la columna izquierda.</li><li>Baja a «Integrar el calendario» y copia la «Dirección secreta en formato iCal».</li></ol></details><details><summary>Dónde está en iCloud</summary><ol><li>En Calendario del iPhone, toca «Calendarios» y la «i» del que quieras.</li><li>Activa «Calendario público» y usa «Compartir enlace».</li><li>Ese enlace permite verlo a cualquiera que lo tenga.</li></ol></details>',note:'Solo se leen las actividades; aquí no se modifican. Las verán los dos.',ok:'Conectar',
    go:v=>{const b={nombre:need(text(v.nombre),'Escribe un nombre.'),url:need(text(v.url),'Pega el enlace.'),persona:v.persona};return async()=>{let c;try{c=await api('calendario',b)}catch(e){throw Object.assign(why(e),{msg:why(e).message})}C.list.push({id:c.id,nombre:c.nombre,persona:c.persona});keepCal();for(const m in at)delete at[m];repaint()}}}),

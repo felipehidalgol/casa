@@ -1,5 +1,5 @@
 // Abre la app sin señal y muestra los avisos. Los datos no pasan por aquí.
-const V='casa-bfd6d119',SHELL=['./','supabase.js','web.js?v=ba6507f6','icono.png','app.webmanifest'];
+const V='casa-4efb3355',SHELL=['./','supabase.js','web.js?v=5095c294','icono.png','app.webmanifest'];
 addEventListener('install',e=>e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL.map(u=>new Request(u,{cache:'reload'})))).then(()=>skipWaiting())));
 addEventListener('activate',e=>e.waitUntil(caches.keys().then(l=>Promise.all(l.filter(k=>k.startsWith('casa-')&&k!==V&&k!=='casa-letra').map(k=>caches.delete(k)))).then(()=>clients.claim())));
 addEventListener('fetch',e=>{const r=e.request,u=new URL(r.url);if(r.method!=='GET')return;
