@@ -119,7 +119,53 @@ const fail={red:'No hay conexión. Prueba otra vez.',enlace:'Ese enlace no sirve
 const COOK={red:'No hay conexión. Las recetas guardadas se pueden ver igual.',enlace:'Ese enlace no sirve. Copia la dirección completa de la receta.',sin_receta:'Esa página no trae la receta ordenada. Puedes escribirla a mano.',sitio:'El sitio de recetas no respondió. Prueba con otra.',espera:'Muchas búsquedas seguidas. Prueba en un minuto.',texto:'Escribe qué quieres cocinar.',sin_clave:'Falta activar la búsqueda de videos.',cuota:'Por hoy se acabaron las búsquedas gratis de videos.',clave_mala:'Google no acepta esa clave. Revisa que esté completa y que YouTube Data API v3 esté habilitada.',videos:'YouTube no respondió. Prueba otra vez.',sesion:fail.sesion};
 const cocina=(a,b)=>api(a,b,'cocina').catch(e=>{throw Object.assign(Error(),{msg:COOK[e.message]||'No se pudo completar. Prueba otra vez.'})});
 const day=t=>new Date(t).toLocaleDateString('es-CL',{day:'numeric',month:'long'});
+// Perfil privado: vive en otra tabla y nunca se guarda en este equipo. La base exige la clave personal en cada sesión.
+const PF={red:'No hay conexión. El perfil necesita internet.',mala:'La clave no es correcta.',espera:'Muchos intentos seguidos. Prueba en 15 minutos.',corta:'La clave debe tener al menos 8 caracteres.',ya:'Tu perfil ya existe. Entra con tu clave.',cerrado:'El perfil se cerró. Ábrelo otra vez con tu clave.',sesion:'La sesión venció. Sal y vuelve a entrar.'};
+const pfail=k=>Object.assign(Error(k),{k,msg:PF[k]||'No se pudo completar. Prueba otra vez.'}),pchk=e=>{if(e)throw pfail(bad(e).code==='unavailable'?'red':e.code==='42501'?'cerrado':'')};
+const rpc=async(f,a)=>{const{data,error}=await sb.rpc('perfil_'+f,a);pchk(error);if(data?.r&&data.r!=='ok')throw pfail(data.r);return data};
+const perfil={rpc,
+ cargar:async()=>{const e=await rpc('estado'),o={movs:{},incomes:{},budgets:{},rules:{}};const{data:{session}}=await sb.auth.getSession();e.yo=T.config?.personas?.[session?.user.email]||'';e.correo=session?.user.email||'';
+  if(e.abierto)for(let i=0;;i+=1000){const{data,error}=await sb.from('propios').select('col,id,data').order('col').order('id').range(i,i+999);pchk(error);for(const x of data)o[x.col][x.id]={...x.data,id:x.id};if(data.length<1000)break}
+  return{...e,datos:o}},
+ poner:async(col,id,{id:_,...data})=>{const{error}=await sb.from('propios').upsert({col,id,data,updated_at:new Date().toISOString()});pchk(error)},
+ quitar:async(col,id)=>{const{error}=await sb.from('propios').delete().eq('col',col).eq('id',id);pchk(error)},
+ // Programa que cada uno instala en su propio Gmail. Lee solo los avisos de Mercado Pago y entrega monto, detalle y fecha.
+ programa:enlace=>`// Nuestra casa: entrega a tu perfil los avisos de Mercado Pago. No compartas este código: incluye tu llave.
+var URL_CASA = '${URL_}/rest/v1/rpc/perfil_recibir', CLAVE = '${KEY}', LLAVE = '${enlace}';
+${leer.toString()}
+function revisar() {
+  var movs = [];
+  GmailApp.search('from:info@mercadopago.cl newer_than:3d', 0, 50).forEach(function (h) {
+    h.getMessages().forEach(function (m) {
+      if (m.getFrom().indexOf('info@mercadopago.cl') < 0) return;
+      var x = leer(m.getSubject(), m.getPlainBody() || m.getBody().replace(/<style[\\s\\S]*?<\\/style>|<[^>]+>/g, ' '));
+      if (x) { x.id = 'mp-' + m.getId(); x.date = Utilities.formatDate(m.getDate(), 'America/Santiago', 'yyyy-MM-dd'); movs.push(x); }
+    });
+  });
+  if (!movs.length) return;
+  var r = UrlFetchApp.fetch(URL_CASA, { method: 'post', contentType: 'application/json', headers: { apikey: CLAVE }, payload: JSON.stringify({ enlace: LLAVE, movimientos: movs.slice(0, 100) }) });
+  if (JSON.parse(r.getContentText()).r !== 'ok') throw new Error('La llave ya no sirve. Copia el programa otra vez desde tu perfil.');
+}
+function instalar() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('revisar').timeBased().everyMinutes(10).create();
+  revisar();
+}
+`};
+function leer(asunto, cuerpo) {
+  var t = cuerpo.replace(/&nbsp;|[\u00a0*]/g, ' ').replace(/\s+/g, ' '), n = function (s) { return Number(s.replace(/\D/g, '')); }, m;
+  if (/Enviamos tu transferencia/i.test(asunto) && (m = /transferencia de \$ ?([\d.]+)/i.exec(t))) {
+    var a = /Nombre y apellido: ?(.+?) ?Entidad:/i.exec(t);
+    return { amount: n(m[1]), kind: 'gasto', note: 'Transferencia a ' + (a ? a[1] : 'otra cuenta') };
+  }
+  if (/devolvi|devuelto/i.test(asunto) && (m = /(?:devoluci[oó]n|pago) de \$ ?([\d.]+)/i.exec(t))) {
+    var q = /^(.+?) te devolvi/i.exec(asunto);
+    return { amount: n(m[1]), kind: 'ingreso', note: 'Devolución' + (q ? ' de ' + q[1] : '') };
+  }
+  return null;
+}
 window.casaWeb={
+ perfil,
  cocina,loadCal,extra:d=>(C.m[d.slice(0,7)]||[]).filter(x=>x.days.includes(d)),onCal:f=>repaint=f,
  forms:({need,text,people})=>({
   extcal:()=>({t:'Conectar un calendario',f:[['nombre','Nombre','text',''],['url','Enlace del calendario','link',''],['persona','De quién es',[['both','De los dos'],...people()],store('nc-me')||'both']],html:'<details><summary>Dónde está el enlace en Google</summary><ol><li>En un computador, abre calendar.google.com.</li><li>Entra a la configuración de tu calendario, en la columna izquierda.</li><li>Baja a «Integrar el calendario» y copia la «Dirección secreta en formato iCal».</li></ol></details><details><summary>Dónde está en iCloud</summary><ol><li>En Calendario del iPhone, toca «Calendarios» y la «i» del que quieras.</li><li>Activa «Calendario público» y usa «Compartir enlace».</li><li>Ese enlace permite verlo a cualquiera que lo tenga.</li></ol></details>',note:'Solo se leen las actividades; aquí no se modifican. Las verán los dos.',ok:'Conectar',
