@@ -129,22 +129,24 @@ const perfil={rpc,
   return{...e,datos:o}},
  poner:async(col,id,{id:_,...data})=>{const{error}=await sb.from('propios').upsert({col,id,data,updated_at:new Date().toISOString()});pchk(error)},
  quitar:async(col,id)=>{const{error}=await sb.from('propios').delete().eq('col',col).eq('id',id);pchk(error)},
- // Programa que cada uno instala en su propio Gmail. Lee solo los avisos de Mercado Pago y entrega monto, detalle y fecha.
- programa:enlace=>`// Nuestra casa: entrega a tu perfil los avisos de Mercado Pago. No compartas este código: incluye tu llave.
+ // Programa que cada uno instala en su propio Gmail. Lee solo los avisos del banco y entrega monto, detalle y fecha.
+ programa:(enlace,yo)=>`// Nuestra casa: entrega a tu perfil los avisos de BancoEstado, Mercado Pago e Itaú. No compartas este código: incluye tu llave.
 var URL_CASA = '${URL_}/rest/v1/rpc/perfil_recibir', CLAVE = '${KEY}', LLAVE = '${enlace}';
+var YO = ${JSON.stringify(yo)};
 ${leer.toString()}
 function revisar() {
-  var movs = [];
-  GmailApp.search('from:info@mercadopago.cl newer_than:3d', 0, 50).forEach(function (h) {
+  var movs = [], desde = Date.now() - 4 * 864e5;
+  GmailApp.search('{from:notificaciones@correo.bancoestado.cl from:noreply@correo.bancoestado.cl from:info@mercadopago.cl from:info@mercadopago.com from:transferencias@itau.cl} newer_than:3d', 0, 100).forEach(function (h) {
     h.getMessages().forEach(function (m) {
-      if (m.getFrom().indexOf('info@mercadopago.cl') < 0) return;
-      var x = leer(m.getSubject(), m.getPlainBody() || m.getBody().replace(/<style[\\s\\S]*?<\\/style>|<[^>]+>/g, ' '));
+      if (m.getDate().getTime() < desde) return;
+      var x = leer(m.getFrom(), m.getSubject(), m.getPlainBody() || m.getBody().replace(/<style[\\s\\S]*?<\\/style>|<[^>]+>/g, ' '), YO);
       if (x) { x.id = 'mp-' + m.getId(); x.date = Utilities.formatDate(m.getDate(), 'America/Santiago', 'yyyy-MM-dd'); movs.push(x); }
     });
   });
-  if (!movs.length) return;
-  var r = UrlFetchApp.fetch(URL_CASA, { method: 'post', contentType: 'application/json', headers: { apikey: CLAVE }, payload: JSON.stringify({ enlace: LLAVE, movimientos: movs.slice(0, 100) }) });
-  if (JSON.parse(r.getContentText()).r !== 'ok') throw new Error('La llave ya no sirve. Copia el programa otra vez desde tu perfil.');
+  for (var i = 0; i < movs.length; i += 100) {
+    var r = UrlFetchApp.fetch(URL_CASA, { method: 'post', contentType: 'application/json', headers: { apikey: CLAVE }, payload: JSON.stringify({ enlace: LLAVE, movimientos: movs.slice(i, i + 100) }) });
+    if (JSON.parse(r.getContentText()).r !== 'ok') throw new Error('La llave ya no sirve. Copia el programa otra vez desde tu perfil.');
+  }
 }
 function instalar() {
   ScriptApp.getProjectTriggers().forEach(function (t) { ScriptApp.deleteTrigger(t); });
@@ -152,15 +154,34 @@ function instalar() {
   revisar();
 }
 `};
-function leer(asunto, cuerpo) {
-  var t = cuerpo.replace(/&nbsp;|[\u00a0*]/g, ' ').replace(/\s+/g, ' '), n = function (s) { return Number(s.replace(/\D/g, '')); }, m;
+function leer(de, asunto, cuerpo, yo) {
+  var t = cuerpo.replace(/&nbsp;|[\u00a0*|#]/g, ' ').replace(/\s+/g, ' ').trim(), n = function (s) { return Number(s.replace(/\D/g, '')); }, m, a;
+  var pal = function (s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().split(/[^A-Z]+/).filter(Boolean); };
+  // A un mismo correo pueden llegar avisos de otra persona: el titular del aviso debe calzar con el nombre completo.
+  var mio = function (s) { var y = pal(yo), p = pal(s); return p.length > 1 && p.every(function (x) { return y.indexOf(x) >= 0; }); };
+  var es = function (d) { return new RegExp('(^|<)' + d.replace(/\./g, '\\.') + '>?$', 'i').test(de.trim()); };
+  if (es('notificaciones@correo.bancoestado.cl')) {
+    m = /^(.+?) Se ha realizado (?:una )?compra(?: [\w-]+)? por \$ ?([\d.]+) en (.+?) asociado a su tarjeta/i.exec(t);
+    return m && mio(m[1]) ? { amount: n(m[2]), kind: 'gasto', note: m[3].replace(/^DL( \*|\*| )/i, '').replace(/ CL$/, '').trim() } : null;
+  }
+  if (es('noreply@correo.bancoestado.cl')) {
+    m = /Estimado\(a\) (.+?) Acabas de realizar una Transferencia.+?Monto transferido: ?\$ ?([\d.]+).+?Hacia: ?Nombre: ?(.+?) ?RUT:/i.exec(t);
+    return m && mio(m[1]) ? { amount: n(m[2]), kind: 'gasto', note: 'Transferencia a ' + m[3] } : null;
+  }
+  if (es('transferencias@itau.cl')) {
+    m = /cliente (.+?) ?, ha instruido una transferencia.+?Titular Cuenta: ?(.+?) Monto: ?\$ ?([\d.]+)/i.exec(t);
+    return m && mio(m[2]) ? { amount: n(m[3]), kind: 'ingreso', note: 'Transferencia de ' + m[1] } : null;
+  }
+  if (!es('info@mercadopago.cl') && !es('info@mercadopago.com')) return null;
   if (/Enviamos tu transferencia/i.test(asunto) && (m = /transferencia de \$ ?([\d.]+)/i.exec(t))) {
-    var a = /Nombre y apellido: ?(.+?) ?Entidad:/i.exec(t);
+    a = /Nombre y apellido: ?(.+?) ?Entidad:/i.exec(t);
     return { amount: n(m[1]), kind: 'gasto', note: 'Transferencia a ' + (a ? a[1] : 'otra cuenta') };
   }
+  // Si se pagó con la tarjeta de un banco, ese banco ya avisa: solo cuenta lo pagado con dinero de Mercado Pago.
+  if ((a = /^Pago aprobado en (.+)/i.exec(asunto)) && (m = /Pagaste \$ ?([\d.]+) Dinero disponible/i.exec(t))) return { amount: n(m[1]), kind: 'gasto', note: a[1].trim() };
   if (/devolvi|devuelto/i.test(asunto) && (m = /(?:devoluci[oó]n|pago) de \$ ?([\d.]+)/i.exec(t))) {
-    var q = /^(.+?) te devolvi/i.exec(asunto);
-    return { amount: n(m[1]), kind: 'ingreso', note: 'Devolución' + (q ? ' de ' + q[1] : '') };
+    a = /^(.+?) te devolvi/i.exec(asunto);
+    return { amount: n(m[1]), kind: 'ingreso', note: 'Devolución' + (a ? ' de ' + a[1] : '') };
   }
   return null;
 }
