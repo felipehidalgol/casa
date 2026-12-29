@@ -119,7 +119,74 @@ const fail={red:'No hay conexión. Prueba otra vez.',enlace:'Ese enlace no sirve
 const COOK={red:'No hay conexión. Las recetas guardadas se pueden ver igual.',enlace:'Ese enlace no sirve. Copia la dirección completa de la receta.',sin_receta:'Esa página no trae la receta ordenada. Puedes escribirla a mano.',sitio:'El sitio de recetas no respondió. Prueba con otra.',espera:'Muchas búsquedas seguidas. Prueba en un minuto.',texto:'Escribe qué quieres cocinar.',sin_clave:'Falta activar la búsqueda de videos.',cuota:'Por hoy se acabaron las búsquedas gratis de videos.',clave_mala:'Google no acepta esa clave. Revisa que esté completa y que YouTube Data API v3 esté habilitada.',videos:'YouTube no respondió. Prueba otra vez.',sesion:fail.sesion};
 const cocina=(a,b)=>api(a,b,'cocina').catch(e=>{throw Object.assign(Error(),{msg:COOK[e.message]||'No se pudo completar. Prueba otra vez.'})});
 const day=t=>new Date(t).toLocaleDateString('es-CL',{day:'numeric',month:'long'});
+// Perfil privado: vive en otra tabla y nunca se guarda en este equipo. La base exige la clave personal en cada sesión.
+const PF={red:'No hay conexión. El perfil necesita internet.',mala:'La clave no es correcta.',espera:'Muchos intentos seguidos. Prueba en 15 minutos.',corta:'La clave debe tener al menos 8 caracteres.',ya:'Tu perfil ya existe. Entra con tu clave.',cerrado:'El perfil se cerró. Ábrelo otra vez con tu clave.',sesion:'La sesión venció. Sal y vuelve a entrar.'};
+const pfail=k=>Object.assign(Error(k),{k,msg:PF[k]||'No se pudo completar. Prueba otra vez.'}),pchk=e=>{if(e)throw pfail(bad(e).code==='unavailable'?'red':e.code==='42501'?'cerrado':'')};
+const rpc=async(f,a)=>{const{data,error}=await sb.rpc('perfil_'+f,a);pchk(error);if(data?.r&&data.r!=='ok')throw pfail(data.r);return data};
+const perfil={rpc,
+ cargar:async()=>{const e=await rpc('estado'),o={movs:{},incomes:{},budgets:{},rules:{}};const{data:{session}}=await sb.auth.getSession();e.yo=T.config?.personas?.[session?.user.email]||'';e.correo=session?.user.email||'';
+  if(e.abierto)for(let i=0;;i+=1000){const{data,error}=await sb.from('propios').select('col,id,data').order('col').order('id').range(i,i+999);pchk(error);for(const x of data)o[x.col][x.id]={...x.data,id:x.id};if(data.length<1000)break}
+  return{...e,datos:o}},
+ poner:async(col,id,{id:_,...data})=>{const{error}=await sb.from('propios').upsert({col,id,data,updated_at:new Date().toISOString()});pchk(error)},
+ quitar:async(col,id)=>{const{error}=await sb.from('propios').delete().eq('col',col).eq('id',id);pchk(error)},
+ // Programa que cada uno instala en su propio Gmail. Lee solo los avisos del banco y entrega monto, detalle y fecha.
+ programa:(enlace,yo)=>`// Nuestra casa: entrega a tu perfil los avisos de BancoEstado, Mercado Pago e Itaú. No compartas este código: incluye tu llave.
+var URL_CASA = '${URL_}/rest/v1/rpc/perfil_recibir', CLAVE = '${KEY}', LLAVE = '${enlace}';
+var YO = ${JSON.stringify(yo)};
+${leer.toString()}
+function revisar() {
+  var movs = [], desde = Date.now() - 4 * 864e5;
+  GmailApp.search('{from:notificaciones@correo.bancoestado.cl from:noreply@correo.bancoestado.cl from:info@mercadopago.cl from:info@mercadopago.com from:transferencias@itau.cl} newer_than:3d', 0, 100).forEach(function (h) {
+    h.getMessages().forEach(function (m) {
+      if (m.getDate().getTime() < desde) return;
+      var x = leer(m.getFrom(), m.getSubject(), m.getPlainBody() || m.getBody().replace(/<style[\\s\\S]*?<\\/style>|<[^>]+>/g, ' '), YO);
+      if (x) { x.id = 'mp-' + m.getId(); x.date = Utilities.formatDate(m.getDate(), 'America/Santiago', 'yyyy-MM-dd'); movs.push(x); }
+    });
+  });
+  for (var i = 0; i < movs.length; i += 100) {
+    var r = UrlFetchApp.fetch(URL_CASA, { method: 'post', contentType: 'application/json', headers: { apikey: CLAVE }, payload: JSON.stringify({ enlace: LLAVE, movimientos: movs.slice(i, i + 100) }) });
+    if (JSON.parse(r.getContentText()).r !== 'ok') throw new Error('La llave ya no sirve. Copia el programa otra vez desde tu perfil.');
+  }
+}
+function instalar() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('revisar').timeBased().everyMinutes(10).create();
+  revisar();
+}
+`};
+function leer(de, asunto, cuerpo, yo) {
+  var t = cuerpo.replace(/&nbsp;|[\u00a0*|#]/g, ' ').replace(/\s+/g, ' ').trim(), n = function (s) { return Number(s.replace(/\D/g, '')); }, m, a;
+  var pal = function (s) { return s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().split(/[^A-Z]+/).filter(Boolean); };
+  // A un mismo correo pueden llegar avisos de otra persona: el titular del aviso debe calzar con el nombre completo.
+  var mio = function (s) { var y = pal(yo), p = pal(s); return p.length > 1 && p.every(function (x) { return y.indexOf(x) >= 0; }); };
+  var es = function (d) { return new RegExp('(^|<)' + d.replace(/\./g, '\\.') + '>?$', 'i').test(de.trim()); };
+  if (es('notificaciones@correo.bancoestado.cl')) {
+    m = /^(.+?) Se ha realizado (?:una )?compra(?: [\w-]+)? por \$ ?([\d.]+) en (.+?) asociado a su tarjeta/i.exec(t);
+    return m && mio(m[1]) ? { amount: n(m[2]), kind: 'gasto', note: m[3].replace(/^DL( \*|\*| )/i, '').replace(/ CL$/, '').trim() } : null;
+  }
+  if (es('noreply@correo.bancoestado.cl')) {
+    m = /Estimado\(a\) (.+?) Acabas de realizar una Transferencia.+?Monto transferido: ?\$ ?([\d.]+).+?Hacia: ?Nombre: ?(.+?) ?RUT:/i.exec(t);
+    return m && mio(m[1]) ? { amount: n(m[2]), kind: 'gasto', note: 'Transferencia a ' + m[3] } : null;
+  }
+  if (es('transferencias@itau.cl')) {
+    m = /cliente (.+?) ?, ha instruido una transferencia.+?Titular Cuenta: ?(.+?) Monto: ?\$ ?([\d.]+)/i.exec(t);
+    return m && mio(m[2]) ? { amount: n(m[3]), kind: 'ingreso', note: 'Transferencia de ' + m[1] } : null;
+  }
+  if (!es('info@mercadopago.cl') && !es('info@mercadopago.com')) return null;
+  if (/Enviamos tu transferencia/i.test(asunto) && (m = /transferencia de \$ ?([\d.]+)/i.exec(t))) {
+    a = /Nombre y apellido: ?(.+?) ?Entidad:/i.exec(t);
+    return { amount: n(m[1]), kind: 'gasto', note: 'Transferencia a ' + (a ? a[1] : 'otra cuenta') };
+  }
+  // Si se pagó con la tarjeta de un banco, ese banco ya avisa: solo cuenta lo pagado con dinero de Mercado Pago.
+  if ((a = /^Pago aprobado en (.+)/i.exec(asunto)) && (m = /Pagaste \$ ?([\d.]+) Dinero disponible/i.exec(t))) return { amount: n(m[1]), kind: 'gasto', note: a[1].trim() };
+  if (/devolvi|devuelto/i.test(asunto) && (m = /(?:devoluci[oó]n|pago) de \$ ?([\d.]+)/i.exec(t))) {
+    a = /^(.+?) te devolvi/i.exec(asunto);
+    return { amount: n(m[1]), kind: 'ingreso', note: 'Devolución' + (a ? ' de ' + a[1] : '') };
+  }
+  return null;
+}
 window.casaWeb={
+ perfil,
  cocina,loadCal,extra:d=>(C.m[d.slice(0,7)]||[]).filter(x=>x.days.includes(d)),onCal:f=>repaint=f,
  forms:({need,text,people})=>({
   extcal:()=>({t:'Conectar un calendario',f:[['nombre','Nombre','text',''],['url','Enlace del calendario','link',''],['persona','De quién es',[['both','De los dos'],...people()],store('nc-me')||'both']],html:'<details><summary>Dónde está el enlace en Google</summary><ol><li>En un computador, abre calendar.google.com.</li><li>Entra a la configuración de tu calendario, en la columna izquierda.</li><li>Baja a «Integrar el calendario» y copia la «Dirección secreta en formato iCal».</li></ol></details><details><summary>Dónde está en iCloud</summary><ol><li>En Calendario del iPhone, toca «Calendarios» y la «i» del que quieras.</li><li>Activa «Calendario público» y usa «Compartir enlace».</li><li>Ese enlace permite verlo a cualquiera que lo tenga.</li></ol></details>',note:'Solo se leen las actividades; aquí no se modifican. Las verán los dos.',ok:'Conectar',
